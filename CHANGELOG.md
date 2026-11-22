@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
+- OpenSearch UI: the dashboards, visualizations and index patterns are imported automatically into the workspace `SIEM` of the application, and linked to the domain as its data source. The session of aes-siem-configure-aes is set as application administrator (the assumed-role session ARN is needed). The import runs only when the workspace has no dashboards, and never fails the deployment
+- Added the parameter `OpenSearchUiReadAccessToAccount` (default: false). When true, all IAM users and roles of the AWS account are mapped to the read only role `readall` of the domain, so that they can see the dashboards in OpenSearch UI. Use it only for evaluation
 - Added unit tests for es-loader under tests/. They run without OpenSearch, check that every log type in aws.ini builds its logconfig and imports its sf_ module, and can be run from a fresh venv with `pip install -r tests/requirements.txt && pytest tests` #489
 - Added a GitHub Actions workflow that runs pytest, flake8 on changed Python files, a version string check and cfn-lint on every pull request #489
 - Added deployment/bump_version.py. `python3 deployment/bump_version.py <new version>` updates the version in every file, and `--check` fails when a file has a different version #489
@@ -51,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The deployment uses `plugins.index_state_management.rollover_alias` and `plugins.alerting.alert_history_*` instead of the legacy `opendistro.*` names for OpenSearch domains, and does not set the advanced option `override_main_response_version` for 3.x domains (#505)
 
 ### Fixed
+- Security Analytics detectors: use the rollover alias (`log-aws-cloudtrail`), or the names of the indices if there is no alias, as the index of a detector. A wildcard pattern was rejected with "Index patterns are not supported for doc level monitors"
 - Fixed Security Lake v2 (Apache Iceberg) data files not being loaded because their file names did not match s3_key. Parquet files in aws-security-data-lake-\* buckets are now treated as Security Lake logs and Iceberg metadata files are ignored #496
 - Fixed EKS audit logs from Security Lake not being loaded because of mapping conflicts of free-form api.request.data / api.response.data #496
 - Fixed all requests failing with 403 on OpenSearch Serverless NextGen collections. The region and service for SigV4 are now read correctly from NextGen endpoints (<id>.aoss.<region>.on.aws) #493

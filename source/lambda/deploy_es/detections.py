@@ -112,6 +112,21 @@ class SecurityAnalytics(object):
             return False
         return len(self._json(response)) > 0
 
+    def detector_indices(self, pattern):
+        """Indices for a detector. Security Analytics (doc level monitors)
+        rejects index patterns with a wildcard. Use the rollover alias (the
+        pattern without the trailing '-*') so that new indices are covered.
+        If there is no alias, use the names of the existing indices."""
+        alias = pattern[:-2] if pattern.endswith('-*') else pattern
+        response = self.request('GET', f'_alias/{alias}')
+        if response.status_code == 200 and self._json(response):
+            return [alias]
+        response = self.request(
+            'GET', f'_cat/indices/{pattern}?format=json&h=index')
+        if response.status_code != 200:
+            return []
+        return sorted(i['index'] for i in self._json(response))
+
     def _search(self, path, body):
         response = self.request('POST', path, json=body)
         if response.status_code != 200:
@@ -222,11 +237,14 @@ def setup_detection_content(request, enable_detectors, packs,
             logger.info(msg)
             return {'skipped': msg}
         sa.ensure_mappings(CLOUDTRAIL_INDEX_PATTERN, CLOUDTRAIL_TOPIC)
+        indices = sa.detector_indices(CLOUDTRAIL_INDEX_PATTERN)
+        if not indices:
+            return {'skipped': 'no index or alias for CloudTrail'}
         if enable_detectors:
             ids = sa.prepackaged_rule_ids(CLOUDTRAIL_TOPIC)
             results['cloudtrail'] = sa.ensure_detector(
                 detector_name('cloudtrail'), CLOUDTRAIL_TOPIC,
-                [CLOUDTRAIL_INDEX_PATTERN], pre_packaged_ids=ids)
+                indices, pre_packaged_ids=ids)
         for pack in packs:
             custom_ids = []
             for _, sigma_text in load_pack_rules(pack, base_dir):
@@ -235,7 +253,7 @@ def setup_detection_content(request, enable_detectors, packs,
                     custom_ids.append(rule_id)
             results[pack] = sa.ensure_detector(
                 detector_name(f'pack-{pack}'), CLOUDTRAIL_TOPIC,
-                [CLOUDTRAIL_INDEX_PATTERN], custom_ids=custom_ids)
+                indices, custom_ids=custom_ids)
     except Exception:
         logger.exception('failed to set up detection content')
         results['error'] = 'see the log'

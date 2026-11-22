@@ -452,6 +452,8 @@ class AosDeployment(object):
             'kibana_admin_pass': aes_domain.get_att('kibanapass').to_string(),
             'deploy_role_arn': aes_siem_deploy_role_for_lambda.role_arn,
             'aes_domain': aes_domain,
+            'aes_config': aes_config,
+            'lambda_configure_es': lambda_configure_es,
         }
 
         return result
