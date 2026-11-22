@@ -311,6 +311,15 @@ class MyAesSiemStack(cdk.Stack):
                          'administrator of the OpenSearch UI application'),
             default='')
 
+        opensearch_ui_read_all = cdk.CfnParameter(
+            self, 'OpenSearchUiReadAccessToAccount',
+            allowed_values=['true', 'false'],
+            description=('Map all IAM users and roles of this AWS account to '
+                         'the read only role (readall) of the domain, so '
+                         'that they can read all indices in OpenSearch UI. '
+                         'Use it only for evaluation'),
+            default='false')
+
         opensearch_ui_source_cidrs = cdk.CfnParameter(
             self, 'OpenSearchUiAllowedSourceCidrs',
             allowed_pattern=r'^[0-9a-fA-F:./\s]*$',
@@ -573,6 +582,7 @@ class MyAesSiemStack(cdk.Stack):
                      'Parameters': [enable_opensearch_ui.logical_id,
                                     opensearch_ui_name.logical_id,
                                     opensearch_ui_admin_arn.logical_id,
+                                    opensearch_ui_read_all.logical_id,
                                     opensearch_ui_source_cidrs.logical_id]},
                     {'Label': {'default': 'Detection content - optional'},
                      'Parameters': [enable_security_analytics.logical_id,
@@ -616,6 +626,7 @@ class MyAesSiemStack(cdk.Stack):
             'enable_opensearch_ui': enable_opensearch_ui,
             'opensearch_ui_name': opensearch_ui_name,
             'opensearch_ui_admin_arn': opensearch_ui_admin_arn,
+            'opensearch_ui_read_all': opensearch_ui_read_all,
             'opensearch_ui_source_cidrs': opensearch_ui_source_cidrs,
             'nextgen_retention_days': nextgen_retention_days,
             'nextgen_warm_after_days': nextgen_warm_after_days,
@@ -1466,7 +1477,14 @@ class MyAesSiemStack(cdk.Stack):
         # optional OpenSearch UI application. Disabled by default
         OpenSearchUi(
             self, PARTITION, cfn_parameters_dict, cfn_conditions_dict,
-            aos_deployment_result['aes_domain'], aos_domain_arn).create()
+            aos_deployment_result['aes_domain'], aos_domain_arn,
+            aes_config=aos_deployment_result['aes_config'],
+            lambda_configure_es=aos_deployment_result[
+                'lambda_configure_es'],
+            deploy_session_arn=(
+                f'arn:{PARTITION}:sts::{cdk.Aws.ACCOUNT_ID}:assumed-role/'
+                'aes-siem-deploy-role-for-lambda/aes-siem-configure-aes')
+        ).create()
 
         lambda_es_loader.add_environment('ENDPOINT', endpoint)
         lambda_es_loader.add_environment('AOSS_TYPE', aoss_type)

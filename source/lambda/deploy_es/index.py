@@ -70,6 +70,8 @@ NEXTGEN_INDEX_WARM_AFTER_DAYS = os.getenv('NEXTGEN_INDEX_WARM_AFTER_DAYS', '')
 ENABLE_SECURITY_ANALYTICS = os.getenv(
     'ENABLE_SECURITY_ANALYTICS', 'false').lower() == 'true'
 DETECTION_PACKS = os.getenv('DETECTION_PACKS', '')
+OPENSEARCH_UI_NAME = os.getenv('OPENSEARCH_UI_NAME', '')
+OPENSEARCH_UI_READ_ALL = os.getenv('OPENSEARCH_UI_READ_ALL', 'false')
 AOS_SUBNET_IDS = os.getenv('AOS_SUBNET_IDS')
 VPCE_ID = os.getenv('VPCE_ID')
 ENDPOINT = os.getenv('ENDPOINT', '')
@@ -403,6 +405,38 @@ def configure_opensearch(dist_name, es_app_data):
                         added_role=es_loader_ec2_role)
     upsert_role_mapping(dist_name, 'aws_log_loader', es_app_data=es_app_data,
                         added_role=ROLE_METRICS_EXPORTER)
+
+
+def grant_read_to_account(dist_name):
+    """Map all IAM users and roles of this account to readall (read only
+    on all indices), so that they can see the dashboards in OpenSearch UI.
+    IAM principals are authenticated with their ARN as the user name, so a
+    wildcard of the user name selects all of them in the account."""
+    if (AOS_SERVICE != 'es' or dist_name != 'opensearch'
+            or OPENSEARCH_UI_READ_ALL != 'true'):
+        return
+    partition = os.environ.get('ROLE_AOS_ADMIN', 'arn:aws').split(':')[1]
+    pattern = f'arn:{partition}:iam::{ACCOUNT_ID}:*'
+    url = (f'https://{ENDPOINT}/_plugins/_security/api/rolesmapping/'
+           'readall')
+    awsauth = auth_aes()
+    res = requests.get(url=url, auth=awsauth, timeout=60)
+    current = {}
+    if res.status_code == 200:
+        current = res.json().get('readall', {})
+    users = set(current.get('users', []))
+    if pattern in users:
+        return
+    users.add(pattern)
+    payload = {
+        'users': sorted(users),
+        'backend_roles': current.get('backend_roles', []),
+        'hosts': current.get('hosts', []),
+        'and_backend_roles': current.get('and_backend_roles', []),
+    }
+    res = requests.put(url=url, auth=awsauth, json=payload,
+                       headers=RESTAPI_HEADERS, timeout=60)
+    logger.info(output_message('role_mapping_readall', res))
 
 
 def upsert_policy(dist_name, awsauth, items):
@@ -894,6 +928,173 @@ def import_saved_objects_into_aos(dist_name, auth, cookies):
                 logger.error(response.text)
 
 
+def _signed_app_request(method, url, **kwargs):
+    """Send a SigV4 signed request to the endpoint of OpenSearch UI.
+
+    The service name of the signature is 'opensearch'. POST needs the
+    x-amz-content-sha256 header, otherwise the application returns 401.
+    """
+    import hashlib
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+
+    headers = {'osd-xsrf': 'true'}
+    headers.update(kwargs.pop('headers', {}))
+    prepared = requests.Request(
+        method, url, headers=headers, **kwargs).prepare()
+    body = prepared.body or b''
+    if isinstance(body, str):
+        body = body.encode('utf-8')
+    signed_headers = dict(prepared.headers)
+    signed_headers['x-amz-content-sha256'] = hashlib.sha256(body).hexdigest()
+    aws_request = AWSRequest(
+        method=method, url=url, data=body, headers=signed_headers)
+    SigV4Auth(boto3.Session().get_credentials(), 'opensearch',
+              REGION).add_auth(aws_request)
+    return requests.request(
+        method, url, data=body, headers=dict(aws_request.headers),
+        timeout=120)
+
+
+OPENSEARCH_UI_WORKSPACE_NAME = 'SIEM'
+
+
+def _ensure_opensearch_ui_workspace(app_endpoint, data_source_id):
+    """Return the ID of the workspace for the dashboards. Create it if there
+    is none. The workspace is readable by all users who can sign in. Return
+    None if the application has no workspace API.
+
+    OpenSearch UI shows saved objects of a workspace only, so the dashboards
+    are imported into a workspace. The data source is associated with it."""
+    response = _signed_app_request(
+        'POST', f'{app_endpoint}/api/workspaces/_list',
+        json={'perPage': 100})
+    if response.status_code != 200:
+        logger.info('Workspace API is not available: '
+                    f'{response.status_code} {response.text[:200]}')
+        return None
+    for ws in response.json().get('result', {}).get('workspaces', []):
+        if ws.get('name') == OPENSEARCH_UI_WORKSPACE_NAME:
+            workspace_id = ws['id']
+            break
+    else:
+        response = _signed_app_request(
+            'POST', f'{app_endpoint}/api/workspaces',
+            json={
+                'attributes': {
+                    'name': OPENSEARCH_UI_WORKSPACE_NAME,
+                    'description': 'SIEM on Amazon OpenSearch Service',
+                    'features': ['use-case-all']},
+                'settings': {'permissions': {
+                    'read': {'users': ['*']},
+                    'library_read': {'users': ['*']}}}})
+        if response.status_code != 200:
+            logger.error('Failed to create workspace: '
+                         f'{response.status_code} {response.text[:300]}')
+            return None
+        workspace_id = response.json()['result']['id']
+        logger.info(f'Created workspace {workspace_id}')
+    response = _signed_app_request(
+        'POST', f'{app_endpoint}/api/workspaces/_associate',
+        json={'workspaceId': workspace_id, 'savedObjects': [
+            {'type': 'data-source', 'id': data_source_id}]})
+    if response.status_code != 200:
+        logger.warning('Failed to associate the data source with the '
+                       f'workspace: {response.status_code} '
+                       f'{response.text[:300]}')
+    return workspace_id
+
+
+def import_saved_objects_into_opensearch_ui():
+    """Import the dashboards into the OpenSearch UI application, if any.
+
+    The application is created by the stack with EnableOpenSearchUi=true.
+    The saved objects are linked to the domain with the data source of the
+    application. This step never fails the deployment, because the endpoint
+    of the application is public and may be unreachable (e.g. Lambda in VPC
+    without NAT) or the role may not be allowed to write.
+    """
+    if not OPENSEARCH_UI_NAME or AOS_SERVICE != 'es':
+        return
+    try:
+        client = boto3.client('opensearch')
+        app_summaries = [
+            a for a in client.list_applications().get(
+                'ApplicationSummaries', [])
+            if a.get('name') == OPENSEARCH_UI_NAME]
+        if not app_summaries:
+            logger.info(f'OpenSearch UI {OPENSEARCH_UI_NAME} is not found. '
+                        f'Skip importing saved objects')
+            return
+        app_endpoint = client.get_application(
+            id=app_summaries[0]['id'])['endpoint'].rstrip('/')
+
+        response = _signed_app_request(
+            'GET', f'{app_endpoint}/api/saved_objects/_find'
+            '?type=data-source')
+        response.raise_for_status()
+        data_sources = response.json().get('saved_objects', [])
+        if not data_sources:
+            logger.warning(
+                'No data source in OpenSearch UI. Skip. '
+                f'identity={boto3.client("sts").get_caller_identity()["Arn"]}'
+                f' response={response.text[:300]}')
+            return
+        data_source_id = data_sources[0]['id']
+
+        status = _signed_app_request('GET', f'{app_endpoint}/api/status')
+        app_version = status.json()['version']['number']
+
+        with ZipFile('dashboard.ndjson.zip') as new_dashboard_zip:
+            new_dashboard_zip.extractall('/tmp/')
+            zip_names = new_dashboard_zip.namelist()
+        saved_objects_file = compat.select_saved_objects_file(
+            zip_names, app_version, 'opensearch')
+        # config objects are rejected by saved_objects/_import (3.x)
+        lines = []
+        with open(f'/tmp/{saved_objects_file}', encoding='utf-8') as fd:
+            for line in fd:
+                if not line.strip():
+                    continue
+                try:
+                    if json.loads(line).get('type') == 'config':
+                        continue
+                except json.JSONDecodeError:
+                    pass
+                lines.append(line)
+        workspace_id = _ensure_opensearch_ui_workspace(
+            app_endpoint, data_source_id)
+        query = f'overwrite=true&dataSourceId={data_source_id}'
+        if workspace_id:
+            # Objects imported into a workspace get new IDs, so importing
+            # again makes duplicates. Import only into an empty workspace.
+            # To update the dashboards, delete the workspace and run again.
+            found = _signed_app_request(
+                'GET', f'{app_endpoint}/api/saved_objects/_find'
+                f'?type=dashboard&per_page=1&workspaces={workspace_id}')
+            if found.status_code == 200 and found.json().get('total'):
+                logger.info(
+                    f'Workspace {workspace_id} has dashboards already. '
+                    'Skip importing saved objects')
+                return
+            query += f'&workspaces={workspace_id}'
+        response = _signed_app_request(
+            'POST', f'{app_endpoint}/api/saved_objects/_import?{query}',
+            files={'file': ('dashboard.ndjson',
+                            ''.join(lines).encode('utf-8'))})
+        if response.status_code == 200:
+            logger.info(
+                'Imported saved objects into OpenSearch UI '
+                f"{OPENSEARCH_UI_NAME}: successCount="
+                f"{response.json().get('successCount')}")
+        else:
+            logger.error('Failed to import saved objects into OpenSearch '
+                         f'UI: {response.status_code} {response.text[:500]}')
+    except Exception:
+        logger.exception('Failed to import saved objects into OpenSearch UI')
+
+
 def resource_validator_handler(event, context):
     if 'ResourceType' in event \
             and event['ResourceType'] == 'AWS::CloudFormation::CustomResource':
@@ -1356,6 +1557,7 @@ def aes_config_create_update(event, context):
         compat.rename_legacy_settings(es_app_data['cluster-settings'])
 
     configure_opensearch(dist_name, es_app_data)
+    grant_read_to_account(dist_name)
     configure_siem(dist_name, es_app_data)
     configure_index_rollover(es_app_data)
 
@@ -1385,6 +1587,8 @@ def aes_config_create_update(event, context):
     if bk_response:
         # Load dashboard and configuration to Global tenant
         import_saved_objects_into_aos(dist_name, awsauth, cookies)
+
+    import_saved_objects_into_opensearch_ui()
 
     if event and 'RequestType' in event:
         # Response For CloudFormation Custome Resource
