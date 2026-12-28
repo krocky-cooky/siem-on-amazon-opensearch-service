@@ -135,14 +135,20 @@ class FakeResponse:
 
 class FakeDomain:
     def __init__(self, indices=('log-aws-cloudtrail-2026-10',),
-                 custom_rules=None, detectors=None):
+                 custom_rules=None, detectors=None, alias=True):
         self.indices = list(indices)
+        self.alias = alias
         self.custom_rules = dict(custom_rules or {})
         self.detectors = list(detectors or [])
         self.calls = []
 
     def __call__(self, method, path, headers=None, **kwargs):
         self.calls.append((method, path, kwargs, headers))
+        if path.startswith('_alias/'):
+            if self.alias and self.indices:
+                return FakeResponse(200, {self.indices[0]: {'aliases': {
+                    path.split('/')[1]: {'is_write_index': True}}}})
+            return FakeResponse(404, {})
         if path.startswith('_cat/indices'):
             return FakeResponse(200, [{'index': i} for i in self.indices])
         if path.startswith('_plugins/_security_analytics/rules/_search'):
@@ -249,3 +255,21 @@ def test_failed_api_calls_are_reported_not_raised():
             return super().__call__(method, path, headers, **kwargs)
     result = detections.setup_detection_content(Denied(), True, [])
     assert result == {'cloudtrail': 'failed'}
+
+
+def test_detector_uses_alias_not_wildcard():
+    domain = FakeDomain()
+    detections.setup_detection_content(domain, True, [])
+    path = '_plugins/_security_analytics/detectors'
+    body = domain.posted(path)[0][2]['json']
+    assert body['inputs'][0]['detector_input']['indices'] == [
+        'log-aws-cloudtrail']
+
+
+def test_detector_uses_index_names_without_alias():
+    domain = FakeDomain(alias=False)
+    detections.setup_detection_content(domain, True, [])
+    path = '_plugins/_security_analytics/detectors'
+    body = domain.posted(path)[0][2]['json']
+    assert body['inputs'][0]['detector_input']['indices'] == [
+        'log-aws-cloudtrail-2026-10']
